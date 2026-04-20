@@ -1,14 +1,41 @@
-import urllib.request
-import json
+import os
+import urllib.error
 from functools import wraps
 from flask import request, jsonify
 import jwt as pyjwt
-from jwt import PyJWKClient
+from jwt import PyJWKClient, PyJWKClientError
 
 # Supabase JWKS endpoint — public keys for ES256 token verification
 JWKS_URL = "https://vjnypuaatapvljhwfhli.supabase.co/auth/v1/.well-known/jwks.json"
 
 _jwks_client = PyJWKClient(JWKS_URL)
+JWT_SECRET = os.environ.get("JWT_SECRET")
+
+
+def _decode_token(token: str) -> dict:
+    header = pyjwt.get_unverified_header(token)
+    algorithm = header.get("alg")
+
+    if algorithm == "HS256":
+        if not JWT_SECRET:
+            raise pyjwt.InvalidTokenError("JWT_SECRET is not configured for HS256 tokens")
+        return pyjwt.decode(
+            token,
+            JWT_SECRET,
+            algorithms=["HS256"],
+            options={"verify_aud": False},
+        )
+
+    if not algorithm:
+        raise pyjwt.InvalidTokenError("Token missing alg header")
+
+    signing_key = _jwks_client.get_signing_key_from_jwt(token)
+    return pyjwt.decode(
+        token,
+        signing_key.key,
+        algorithms=[algorithm],
+        options={"verify_aud": False},
+    )
 
 
 def require_auth(f):
@@ -34,17 +61,11 @@ def require_auth(f):
         token = auth_header.split(" ", 1)[1]
 
         try:
-            # Fetch the signing key that matches the token's kid header
-            signing_key = _jwks_client.get_signing_key_from_jwt(token)
-
-            payload = pyjwt.decode(
-                token,
-                signing_key.key,
-                algorithms=["ES256"],
-                options={"verify_aud": False},
-            )
+            payload = _decode_token(token)
         except pyjwt.ExpiredSignatureError:
             return jsonify({"error": "Token has expired"}), 401
+        except (PyJWKClientError, urllib.error.URLError) as e:
+            return jsonify({"error": f"Could not verify token signature: {str(e)}"}), 401
         except pyjwt.InvalidTokenError as e:
             return jsonify({"error": f"Invalid token: {str(e)}"}), 401
 
